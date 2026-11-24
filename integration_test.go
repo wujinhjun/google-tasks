@@ -15,13 +15,14 @@ import (
 	"google.golang.org/api/tasks/v1"
 )
 
-func TestTaskCRUDThroughCLIAndMCP(t *testing.T) {
+func TestCRUDThroughCLIAndMCP(t *testing.T) {
 	const route = "/tasks/v1/lists/inbox/tasks"
+	const listsRoute = "/tasks/v1/users/@me/lists"
 	type request struct {
 		method, path, page string
 		body               map[string]any
 	}
-	requests := make(chan request, 16)
+	requests := make(chan request, 32)
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		if r.Method == http.MethodPost || r.Method == http.MethodPatch {
@@ -46,6 +47,14 @@ func TestTaskCRUDThroughCLIAndMCP(t *testing.T) {
 			} else {
 				_, _ = w.Write([]byte(`{"items":[{"id":"task2"}]}`))
 			}
+		case r.Method == http.MethodGet && r.URL.Path == listsRoute:
+			if page == "" {
+				_, _ = w.Write([]byte(`{"items":[{"id":"inbox","title":"Inbox"}],"nextPageToken":"second"}`))
+			} else {
+				_, _ = w.Write([]byte(`{"items":[{"id":"projects","title":"Projects"}]}`))
+			}
+		case r.URL.Path == listsRoute || r.URL.Path == listsRoute+"/projects":
+			_, _ = w.Write([]byte(`{"id":"projects","title":"Projects"}`))
 		default:
 			_, _ = w.Write([]byte(`{"id":"task1","title":"Example"}`))
 		}
@@ -53,7 +62,7 @@ func TestTaskCRUDThroughCLIAndMCP(t *testing.T) {
 	defer fake.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 	api, err := tasks.NewService(ctx, option.WithHTTPClient(fake.Client()), option.WithEndpoint(fake.URL+"/"))
 	if err != nil {
 		t.Fatal(err)
@@ -109,17 +118,22 @@ func TestTaskCRUDThroughCLIAndMCP(t *testing.T) {
 	runCLI("delete", "task1")
 	check(request{"DELETE", route + "/task1", "", nil})
 
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	server, err := newMCPServer(service).Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatal(err)
+	connectMCP := func(service taskService) *mcp.ClientSession {
+		t.Helper()
+		serverTransport, clientTransport := mcp.NewInMemoryTransports()
+		server, err := newMCPServer(service).Connect(ctx, serverTransport, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = server.Close() })
+		client, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(ctx, clientTransport, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = client.Close() })
+		return client
 	}
-	defer server.Close()
-	client, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(ctx, clientTransport, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
+	client := connectMCP(service)
 
 	call := func(name string, arguments map[string]any) {
 		t.Helper()
@@ -139,4 +153,51 @@ func TestTaskCRUDThroughCLIAndMCP(t *testing.T) {
 	check(request{"PATCH", route + "/task1", "", map[string]any{"status": "needsAction", "completed": nil}})
 	call("delete_task", map[string]any{"id": "task1"})
 	check(request{"DELETE", route + "/task1", "", nil})
+
+	t.Setenv("GTASKS_LIST_ID", "")
+	runCLI("lists", "add", "Projects")
+	check(request{"POST", listsRoute, "", map[string]any{"title": "Projects"}})
+	var lists []taskList
+	if err := json.Unmarshal([]byte(runCLI("lists")), &lists); err != nil || len(lists) != 2 || lists[1].ID != "projects" {
+		t.Fatalf("expected both list pages, got %#v (%v)", lists, err)
+	}
+	check(request{"GET", listsRoute, "", nil})
+	check(request{"GET", listsRoute, "second", nil})
+	runCLI("lists", "get", "projects")
+	check(request{"GET", listsRoute + "/projects", "", nil})
+	runCLI("lists", "rename", "projects", "Active Projects")
+	check(request{"PATCH", listsRoute + "/projects", "", map[string]any{"title": "Active Projects"}})
+	runCLI("lists", "delete", "projects")
+	check(request{"DELETE", listsRoute + "/projects", "", nil})
+
+	client = connectMCP(taskService{api: api})
+	call("create_task_list", map[string]any{"title": "Projects"})
+	check(request{"POST", listsRoute, "", map[string]any{"title": "Projects"}})
+	call("list_task_lists", map[string]any{})
+	check(request{"GET", listsRoute, "", nil})
+	check(request{"GET", listsRoute, "second", nil})
+	call("get_task_list", map[string]any{"id": "projects"})
+	check(request{"GET", listsRoute + "/projects", "", nil})
+	call("rename_task_list", map[string]any{"id": "projects", "title": "Active Projects"})
+	check(request{"PATCH", listsRoute + "/projects", "", map[string]any{"title": "Active Projects"}})
+	call("delete_task_list", map[string]any{"id": "projects"})
+	check(request{"DELETE", listsRoute + "/projects", "", nil})
+
+	result, err := client.CallTool(ctx, &mcp.CallToolParams{
+		Name: "add_task", Arguments: map[string]any{"title": "Example"},
+	})
+	if err != nil || !result.IsError {
+		t.Fatalf("expected a tool error when no task list is configured, got %+v (%v)", result, err)
+	}
+	result, err = client.CallTool(ctx, &mcp.CallToolParams{
+		Name: "delete_task_list", Arguments: map[string]any{"id": "@default"},
+	})
+	if err != nil || !result.IsError {
+		t.Fatalf("expected a tool error when deleting the default list, got %+v (%v)", result, err)
+	}
+	select {
+	case unexpected := <-requests:
+		t.Fatalf("unexpected API request: %#v", unexpected)
+	default:
+	}
 }

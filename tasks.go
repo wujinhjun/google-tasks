@@ -13,6 +13,8 @@ import (
 
 const taskDateLayout = "2006-01-02"
 
+var errTaskListRequired = errors.New("set GTASKS_LIST_ID to a list ID from gtasks lists (or explicitly use @default)")
+
 type taskService struct {
 	api    *tasks.Service
 	listID string
@@ -74,6 +76,9 @@ type deleteOutput struct {
 }
 
 func (s taskService) list(ctx context.Context) (taskListOutput, error) {
+	if s.listID == "" {
+		return taskListOutput{}, errTaskListRequired
+	}
 	result := taskListOutput{Tasks: []task{}}
 	err := s.api.Tasks.List(s.listID).MaxResults(100).
 		ShowCompleted(true).ShowHidden(true).Pages(ctx, func(page *tasks.Tasks) error {
@@ -85,16 +90,10 @@ func (s taskService) list(ctx context.Context) (taskListOutput, error) {
 	return result, err
 }
 
-func (s taskService) lists(ctx context.Context) ([]*tasks.TaskList, error) {
-	result := []*tasks.TaskList{}
-	err := s.api.Tasklists.List().MaxResults(100).Pages(ctx, func(page *tasks.TaskLists) error {
-		result = append(result, page.Items...)
-		return nil
-	})
-	return result, err
-}
-
 func (s taskService) get(ctx context.Context, id string) (task, error) {
+	if s.listID == "" {
+		return task{}, errTaskListRequired
+	}
 	if strings.TrimSpace(id) == "" {
 		return task{}, errors.New("task ID is required")
 	}
@@ -102,6 +101,9 @@ func (s taskService) get(ctx context.Context, id string) (task, error) {
 }
 
 func (s taskService) create(ctx context.Context, input createInput) (task, error) {
+	if s.listID == "" {
+		return task{}, errTaskListRequired
+	}
 	if input.Due != nil && *input.Due == "" {
 		input.Due = nil
 	}
@@ -113,6 +115,9 @@ func (s taskService) create(ctx context.Context, input createInput) (task, error
 }
 
 func (s taskService) update(ctx context.Context, input updateInput) (task, error) {
+	if s.listID == "" {
+		return task{}, errTaskListRequired
+	}
 	if strings.TrimSpace(input.ID) == "" {
 		return task{}, errors.New("task ID is required")
 	}
@@ -135,6 +140,9 @@ func (s taskService) update(ctx context.Context, input updateInput) (task, error
 }
 
 func (s taskService) delete(ctx context.Context, id string) (deleteOutput, error) {
+	if s.listID == "" {
+		return deleteOutput{}, errTaskListRequired
+	}
 	if strings.TrimSpace(id) == "" {
 		return deleteOutput{}, errors.New("task ID is required")
 	}

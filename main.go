@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -47,7 +46,7 @@ func newCommand(load serviceLoader) *cobra.Command {
 		return func(cmd *cobra.Command, args []string) error {
 			listID := strings.TrimSpace(os.Getenv("GTASKS_LIST_ID"))
 			if needsList && listID == "" {
-				return errors.New("set GTASKS_LIST_ID to a list ID from gtasks lists (or explicitly use @default)")
+				return errTaskListRequired
 			}
 			service, err := load(cmd.Context(), listID)
 			if err != nil {
@@ -83,11 +82,38 @@ func newCommand(load serviceLoader) *cobra.Command {
 		},
 	}
 	lists := &cobra.Command{
-		Use: "lists", Short: "List task lists and their IDs", Args: cobra.NoArgs,
+		Use: "lists", Short: "Manage task lists, or show all lists and their IDs", Args: cobra.NoArgs,
 		RunE: run(false, func(ctx context.Context, s taskService, _ *cobra.Command, _ []string) (any, error) {
 			return s.lists(ctx)
 		}),
 	}
+	lists.AddCommand(
+		&cobra.Command{
+			Use: "get <id>", Short: "Read one task list", Args: cobra.ExactArgs(1),
+			RunE: run(false, func(ctx context.Context, s taskService, _ *cobra.Command, args []string) (any, error) {
+				return s.getList(ctx, args[0])
+			}),
+		},
+		&cobra.Command{
+			Use: "add <title>", Short: "Create a task list", Args: cobra.ExactArgs(1),
+			RunE: run(false, func(ctx context.Context, s taskService, _ *cobra.Command, args []string) (any, error) {
+				return s.createList(ctx, createListInput{Title: args[0]})
+			}),
+		},
+		&cobra.Command{
+			Use: "rename <id> <title>", Short: "Rename a task list", Args: cobra.ExactArgs(2),
+			RunE: run(false, func(ctx context.Context, s taskService, _ *cobra.Command, args []string) (any, error) {
+				return s.renameList(ctx, renameListInput{ID: args[0], Title: args[1]})
+			}),
+		},
+		&cobra.Command{
+			Use: "delete <id>", Short: "Delete a task list and its tasks", Args: cobra.ExactArgs(1),
+			Long: "Delete a task list and its tasks. Google also deletes any originals of assigned tasks in Docs or Chat.",
+			RunE: run(false, func(ctx context.Context, s taskService, _ *cobra.Command, args []string) (any, error) {
+				return s.deleteList(ctx, args[0])
+			}),
+		},
+	)
 	list := &cobra.Command{
 		Use: "list", Short: "List tasks, including completed tasks", Args: cobra.NoArgs,
 		RunE: run(true, func(ctx context.Context, s taskService, _ *cobra.Command, _ []string) (any, error) {
@@ -140,7 +166,7 @@ func newCommand(load serviceLoader) *cobra.Command {
 	}
 	mcp := &cobra.Command{
 		Use: "mcp", Short: "Serve Google Tasks tools over MCP stdio", Args: cobra.NoArgs,
-		RunE: run(true, func(ctx context.Context, s taskService, _ *cobra.Command, _ []string) (any, error) {
+		RunE: run(false, func(ctx context.Context, s taskService, _ *cobra.Command, _ []string) (any, error) {
 			return nil, serveMCP(ctx, s)
 		}),
 	}
