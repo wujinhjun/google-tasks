@@ -31,6 +31,10 @@ type taskList struct {
 	SelfLink string `json:"selfLink,omitempty"`
 }
 
+type taskListsOutput struct {
+	Lists []taskList `json:"lists"`
+}
+
 func listResult(value *tasks.TaskList, err error) (taskList, error) {
 	if err != nil {
 		return taskList{}, err
@@ -45,11 +49,11 @@ func fromGoogleList(value *tasks.TaskList) taskList {
 	}
 }
 
-func (s taskService) lists(ctx context.Context) ([]taskList, error) {
-	result := []taskList{}
+func (s taskService) lists(ctx context.Context) (taskListsOutput, error) {
+	result := taskListsOutput{Lists: []taskList{}}
 	err := s.api.Tasklists.List().MaxResults(100).Pages(ctx, func(page *tasks.TaskLists) error {
 		for _, item := range page.Items {
-			result = append(result, fromGoogleList(item))
+			result.Lists = append(result.Lists, fromGoogleList(item))
 		}
 		return nil
 	})
@@ -57,7 +61,8 @@ func (s taskService) lists(ctx context.Context) ([]taskList, error) {
 }
 
 func (s taskService) getList(ctx context.Context, id string) (taskList, error) {
-	if strings.TrimSpace(id) == "" {
+	id = strings.TrimSpace(id)
+	if id == "" {
 		return taskList{}, errors.New("task list ID is required")
 	}
 	return listResult(s.api.Tasklists.Get(id).Context(ctx).Do())
@@ -72,21 +77,23 @@ func (s taskService) createList(ctx context.Context, input createListInput) (tas
 }
 
 func (s taskService) renameList(ctx context.Context, input renameListInput) (taskList, error) {
-	if strings.TrimSpace(input.ID) == "" {
+	id := strings.TrimSpace(input.ID)
+	if id == "" {
 		return taskList{}, errors.New("task list ID is required")
 	}
 	fields, err := listFields(input.Title)
 	if err != nil {
 		return taskList{}, err
 	}
-	return listResult(s.api.Tasklists.Patch(input.ID, fields).Context(ctx).Do())
+	return listResult(s.api.Tasklists.Patch(id, fields).Context(ctx).Do())
 }
 
 func (s taskService) deleteList(ctx context.Context, id string) (deleteOutput, error) {
-	if strings.TrimSpace(id) == "" {
+	id = strings.TrimSpace(id)
+	if id == "" {
 		return deleteOutput{}, errors.New("task list ID is required")
 	}
-	if id == "@default" {
+	if id == defaultTaskListID {
 		return deleteOutput{}, errors.New("Google does not allow deleting the default task list")
 	}
 	err := s.api.Tasklists.Delete(id).Context(ctx).Do()

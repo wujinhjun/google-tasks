@@ -1,74 +1,129 @@
-# Google Tasks CLI 与 MCP
+# gtasks — Google Tasks CLI & MCP Server
 
-`gtasks` 是一个 Go 二进制，提供命令行和本地 MCP 服务。两种入口使用同一份 Google OAuth 凭据，可管理账号里的任务清单，也可对指定清单内的任务进行增删改查。
+[中文文档](README.zh-CN.md)
 
-## 安装与授权
+`gtasks` is a lightweight Go binary for **macOS** that provides both a CLI and a local stdio MCP server for Google Tasks. Both interfaces share a single Google OAuth token and support managing task lists as well as creating, reading, updating, completing, and deleting tasks across any list.
 
-需要 Go 1.26 或更新版本。
+## Requirements
+
+- macOS
+- Go 1.26 or later
+- A Google Cloud project with the **Google Tasks API** enabled
+
+## Installation
+
+Install directly with Go:
 
 ```sh
-go build -o gtasks .
+go install github.com/wujinhjun/google-tasks/cmd/gtasks@latest
 ```
 
-1. 在 Google Cloud 项目中启用 **Google Tasks API**，在 Google Auth Platform 中创建 **Desktop app** 类型的 OAuth 客户端。若应用处于 **External / Testing**，把自己的 Google 账号加为测试用户。
-2. 下载 OAuth 客户端 JSON，保存为配置目录中的 `gtasks/client.json`。macOS 默认用 `~/Library/Application Support/gtasks/client.json`，Linux 默认用 `${XDG_CONFIG_HOME:-$HOME/.config}/gtasks/client.json`，Windows 默认用 `%AppData%\gtasks\client.json`。
-3. 在运行工具的机器上执行：
+Or build from source:
 
-   ```sh
-   ./gtasks login
-   ./gtasks lists --json
-   export GTASKS_LIST_ID='从 lists 输出中复制清单 ID'
+```sh
+git clone https://github.com/wujinhjun/google-tasks.git
+cd google-tasks
+go build -o gtasks ./cmd/gtasks
+```
+
+## OAuth Setup
+
+1. In Google Cloud Console, enable the **Google Tasks API** and create a **Desktop app** OAuth client under **Google Auth Platform**. If your consent screen is in **External / Testing** mode, add your Google account as a test user.
+2. Download the OAuth client JSON file and save it to:
+
+   ```text
+   ~/Library/Application Support/gtasks/client.json
    ```
 
-也可以显式设为 `GTASKS_LIST_ID=@default`。工具使用的 OAuth scope 是 `https://www.googleapis.com/auth/tasks`，它覆盖账号全部任务。任务操作使用配置中的清单 ID。清单管理命令和 MCP 工具可以直接按 ID 操作账号里的清单，无需设置 `GTASKS_LIST_ID`。授权后的令牌保存在同一配置目录的 `token.json`，在 Unix 上文件权限为 `0600`。External / Testing 签发的 Tasks refresh token 七天后过期，届时需要重新运行 `gtasks login`。
+3. Authorize `gtasks` locally:
 
-## CLI
+   ```sh
+   gtasks login
+   ```
 
-### 清单管理
+`gtasks` requests the `https://www.googleapis.com/auth/tasks` scope, which covers all Google Tasks lists in the account. The resulting OAuth token is saved atomically to `~/Library/Application Support/gtasks/token.json` with `0600` permissions.
 
-```sh
-./gtasks lists --json
-./gtasks lists add "项目" --json
-./gtasks lists get LIST_ID --json
-./gtasks lists rename LIST_ID "进行中的项目" --json
-./gtasks lists delete LIST_ID --json
-```
+> **Note:** Google OAuth apps in **External / Testing** mode issue refresh tokens that expire after 7 days. Re-run `gtasks login` when your token expires.
 
-删除清单会连同其中的任务一起删除。对 Docs 或 Chat 分派任务，Google 也会删除原任务。默认清单无法删除。
+## CLI Usage
 
-### 任务管理
+All commands output indented JSON by default. Pass `--compact` for single-line JSON. Errors are written to `stderr` with a non-zero exit code.
+
+### Task Lists
 
 ```sh
-./gtasks add "周五前发报价" --notes "附报价单" --due 2026-11-27 --json
-./gtasks list --json
-./gtasks get TASK_ID --json
-./gtasks update TASK_ID --title "发新版报价" --due 2026-11-30 --json
-./gtasks complete TASK_ID --json
-./gtasks update TASK_ID --completed=false --json
-./gtasks update TASK_ID --notes="" --due="" --json
-./gtasks delete TASK_ID --json
+gtasks lists
+gtasks lists add "Projects"
+gtasks lists get LIST_ID
+gtasks lists rename LIST_ID "Active Projects"
+gtasks lists delete LIST_ID
 ```
 
-输出默认为缩进 JSON，`--json` 输出紧凑 JSON。错误写入 stderr，进程返回非零状态。日期输入采用 `YYYY-MM-DD`，响应保留 Google 的 RFC 3339 字段。列表会分页读取，并包含已完成任务。删除从 Docs 或 Chat 分派的任务时，Google 也会删除原任务。
+Deleting a task list removes all tasks in it. For tasks assigned from Google Docs or Chat, Google also deletes the original assigned tasks. The default list (`@default`) cannot be deleted.
 
-## 本地 MCP
+### Tasks
 
-先用 CLI 完成授权。把以下配置加入支持 stdio 的 MCP 客户端，按客户端格式调整外层字段，并替换二进制路径和清单 ID。
+Task commands operate on your default list (`@default`) unless `--list <LIST_ID>` is specified.
+
+```sh
+# List open tasks in the default list
+gtasks list
+
+# List all tasks (including completed) in a specific list
+gtasks list --list LIST_ID --include-completed
+
+# Create, read, update, complete, reopen, and delete tasks
+gtasks add "Send quote by Friday" --notes "Attach pricing sheet" --due 2026-11-27
+gtasks add "Draft roadmap" --list LIST_ID
+gtasks get TASK_ID
+gtasks update TASK_ID --title "Send updated quote" --due 2026-11-30
+gtasks complete TASK_ID
+gtasks update TASK_ID --completed=false
+gtasks update TASK_ID --notes="" --due=""
+gtasks delete TASK_ID
+```
+
+- Due dates use `YYYY-MM-DD` input and preserve Google's RFC 3339 format in responses. (Google Tasks API stores due dates at date granularity only.)
+- `gtasks list` paginates automatically and excludes completed tasks by default; pass `--include-completed` to include them.
+- Deleting a task assigned from Google Docs or Chat also deletes the original task in Docs or Chat.
+
+## Local MCP Server
+
+Run `gtasks login` first so `token.json` is stored under your macOS user account, then register `gtasks` in any stdio-compatible MCP client:
 
 ```json
 {
   "mcpServers": {
     "gtasks": {
       "command": "/absolute/path/to/gtasks",
-      "args": ["mcp"],
-      "env": {
-        "GTASKS_LIST_ID": "your-task-list-id"
-      }
+      "args": ["mcp"]
     }
   }
 }
 ```
 
-MCP 客户端以运行过 `gtasks login` 的同一系统用户启动进程。清单工具包括 `list_task_lists`、`get_task_list`、`create_task_list`、`rename_task_list` 和 `delete_task_list`。任务工具包括 `add_task`、`list_tasks`、`get_task`、`update_task` 和 `delete_task`。完成和恢复任务使用 `update_task` 的 `completed` 参数，清空备注或日期传空字符串。
+No environment variables are required.
 
-[Google Tasks API 文档](https://developers.google.com/workspace/tasks/reference/rest) · [Google OAuth 桌面应用授权](https://developers.google.com/identity/protocols/oauth2/native-app)
+### Available MCP Tools
+
+| Category | Tool | Description |
+| --- | --- | --- |
+| Task lists | `list_task_lists` | List all Google Tasks lists in the account (read-only) |
+| Task lists | `get_task_list` | Get a task list by `id` (read-only) |
+| Task lists | `create_task_list` | Create a new task list |
+| Task lists | `rename_task_list` | Rename a task list by `id` |
+| Task lists | `delete_task_list` | Delete a task list and its tasks (destructive; `@default` disallowed) |
+| Tasks | `list_tasks` | List tasks in `list_id` (defaults to `@default`; set `include_completed: true` to include completed tasks; read-only) |
+| Tasks | `get_task` | Get one task by `id` in `list_id` (read-only) |
+| Tasks | `add_task` | Create a task in `list_id` (defaults to `@default`) |
+| Tasks | `update_task` | Update, complete (`completed: true`), or reopen (`completed: false`) a task; pass `""` for `notes` or `due` to clear |
+| Tasks | `delete_task` | Delete a task by `id` in `list_id` (destructive) |
+
+## References
+
+- [Google Tasks API Reference](https://developers.google.com/workspace/tasks/reference/rest)
+- [Google OAuth 2.0 for Desktop Apps](https://developers.google.com/identity/protocols/oauth2/native-app)
+
+## License
+
+[MIT](LICENSE)

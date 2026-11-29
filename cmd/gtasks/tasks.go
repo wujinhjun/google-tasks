@@ -11,26 +11,34 @@ import (
 	"google.golang.org/api/tasks/v1"
 )
 
-const taskDateLayout = "2006-01-02"
-
-var errTaskListRequired = errors.New("set GTASKS_LIST_ID to a list ID from gtasks lists (or explicitly use @default)")
+const (
+	taskDateLayout    = "2006-01-02"
+	defaultTaskListID = "@default"
+)
 
 type taskService struct {
-	api    *tasks.Service
-	listID string
+	api *tasks.Service
+}
+
+type listTasksInput struct {
+	ListID           string `json:"list_id,omitempty" jsonschema:"Task list ID. Defaults to @default."`
+	IncludeCompleted bool   `json:"include_completed,omitempty" jsonschema:"Include completed and hidden tasks (defaults to false)."`
 }
 
 type createInput struct {
-	Title string  `json:"title" jsonschema:"Title of the task"`
-	Notes *string `json:"notes,omitempty" jsonschema:"Task notes"`
-	Due   *string `json:"due,omitempty" jsonschema:"Scheduled date in YYYY-MM-DD format"`
+	ListID string  `json:"list_id,omitempty" jsonschema:"Task list ID. Defaults to @default."`
+	Title  string  `json:"title" jsonschema:"Title of the task"`
+	Notes  *string `json:"notes,omitempty" jsonschema:"Task notes"`
+	Due    *string `json:"due,omitempty" jsonschema:"Scheduled date in YYYY-MM-DD format"`
 }
 
 type taskIDInput struct {
-	ID string `json:"id" jsonschema:"Task ID returned by list or create"`
+	ListID string `json:"list_id,omitempty" jsonschema:"Task list ID. Defaults to @default."`
+	ID     string `json:"id" jsonschema:"Task ID returned by list_tasks or add_task"`
 }
 
 type updateInput struct {
+	ListID    string  `json:"list_id,omitempty" jsonschema:"Task list ID. Defaults to @default."`
 	ID        string  `json:"id" jsonschema:"Task ID"`
 	Title     *string `json:"title,omitempty" jsonschema:"New title"`
 	Notes     *string `json:"notes,omitempty" jsonschema:"New notes. An empty string clears the notes."`
@@ -55,6 +63,19 @@ type taskListOutput struct {
 	Tasks []task `json:"tasks"`
 }
 
+type deleteOutput struct {
+	ID      string `json:"id"`
+	Deleted bool   `json:"deleted"`
+}
+
+func resolveListID(id string) string {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return defaultTaskListID
+	}
+	return id
+}
+
 func taskResult(value *tasks.Task, err error) (task, error) {
 	if err != nil {
 		return task{}, err
@@ -70,40 +91,29 @@ func fromGoogleTask(value *tasks.Task) task {
 	}
 }
 
-type deleteOutput struct {
-	ID      string `json:"id"`
-	Deleted bool   `json:"deleted"`
-}
-
-func (s taskService) list(ctx context.Context) (taskListOutput, error) {
-	if s.listID == "" {
-		return taskListOutput{}, errTaskListRequired
-	}
+func (s taskService) list(ctx context.Context, input listTasksInput) (taskListOutput, error) {
+	listID := resolveListID(input.ListID)
 	result := taskListOutput{Tasks: []task{}}
-	err := s.api.Tasks.List(s.listID).MaxResults(100).
-		ShowCompleted(true).ShowHidden(true).Pages(ctx, func(page *tasks.Tasks) error {
-		for _, item := range page.Items {
-			result.Tasks = append(result.Tasks, fromGoogleTask(item))
-		}
-		return nil
-	})
+	err := s.api.Tasks.List(listID).MaxResults(100).
+		ShowCompleted(input.IncludeCompleted).ShowHidden(input.IncludeCompleted).
+		Pages(ctx, func(page *tasks.Tasks) error {
+			for _, item := range page.Items {
+				result.Tasks = append(result.Tasks, fromGoogleTask(item))
+			}
+			return nil
+		})
 	return result, err
 }
 
-func (s taskService) get(ctx context.Context, id string) (task, error) {
-	if s.listID == "" {
-		return task{}, errTaskListRequired
-	}
-	if strings.TrimSpace(id) == "" {
+func (s taskService) get(ctx context.Context, input taskIDInput) (task, error) {
+	id := strings.TrimSpace(input.ID)
+	if id == "" {
 		return task{}, errors.New("task ID is required")
 	}
-	return taskResult(s.api.Tasks.Get(s.listID, id).Context(ctx).Do())
+	return taskResult(s.api.Tasks.Get(resolveListID(input.ListID), id).Context(ctx).Do())
 }
 
 func (s taskService) create(ctx context.Context, input createInput) (task, error) {
-	if s.listID == "" {
-		return task{}, errTaskListRequired
-	}
 	if input.Due != nil && *input.Due == "" {
 		input.Due = nil
 	}
@@ -111,14 +121,12 @@ func (s taskService) create(ctx context.Context, input createInput) (task, error
 	if err != nil {
 		return task{}, err
 	}
-	return taskResult(s.api.Tasks.Insert(s.listID, fields).Context(ctx).Do())
+	return taskResult(s.api.Tasks.Insert(resolveListID(input.ListID), fields).Context(ctx).Do())
 }
 
 func (s taskService) update(ctx context.Context, input updateInput) (task, error) {
-	if s.listID == "" {
-		return task{}, errTaskListRequired
-	}
-	if strings.TrimSpace(input.ID) == "" {
+	id := strings.TrimSpace(input.ID)
+	if id == "" {
 		return task{}, errors.New("task ID is required")
 	}
 	if input.Title == nil && input.Notes == nil && input.Due == nil && input.Completed == nil {
@@ -136,25 +144,23 @@ func (s taskService) update(ctx context.Context, input updateInput) (task, error
 			fields.NullFields = append(fields.NullFields, "Completed")
 		}
 	}
-	return taskResult(s.api.Tasks.Patch(s.listID, input.ID, fields).Context(ctx).Do())
+	return taskResult(s.api.Tasks.Patch(resolveListID(input.ListID), id, fields).Context(ctx).Do())
 }
 
-func (s taskService) delete(ctx context.Context, id string) (deleteOutput, error) {
-	if s.listID == "" {
-		return deleteOutput{}, errTaskListRequired
-	}
-	if strings.TrimSpace(id) == "" {
+func (s taskService) delete(ctx context.Context, input taskIDInput) (deleteOutput, error) {
+	id := strings.TrimSpace(input.ID)
+	if id == "" {
 		return deleteOutput{}, errors.New("task ID is required")
 	}
-	err := s.api.Tasks.Delete(s.listID, id).Context(ctx).Do()
+	err := s.api.Tasks.Delete(resolveListID(input.ListID), id).Context(ctx).Do()
 	return deleteOutput{ID: id, Deleted: err == nil}, err
 }
 
 func taskFields(title, notes, due *string) (*tasks.Task, error) {
-	task := &tasks.Task{}
+	item := &tasks.Task{}
 	if title != nil {
-		task.Title = strings.TrimSpace(*title)
-		if task.Title == "" || utf8.RuneCountInString(task.Title) > 1024 {
+		item.Title = strings.TrimSpace(*title)
+		if item.Title == "" || utf8.RuneCountInString(item.Title) > 1024 {
 			return nil, errors.New("title must contain 1 to 1024 characters")
 		}
 	}
@@ -162,19 +168,19 @@ func taskFields(title, notes, due *string) (*tasks.Task, error) {
 		if utf8.RuneCountInString(*notes) > 8192 {
 			return nil, errors.New("notes must contain at most 8192 characters")
 		}
-		task.Notes = *notes
-		task.ForceSendFields = []string{"Notes"}
+		item.Notes = *notes
+		item.ForceSendFields = []string{"Notes"}
 	}
 	if due != nil {
 		if *due == "" {
-			task.NullFields = []string{"Due"}
+			item.NullFields = []string{"Due"}
 		} else {
 			date, err := time.Parse(taskDateLayout, *due)
 			if err != nil || date.Format(taskDateLayout) != *due || date.Year() == 0 {
 				return nil, fmt.Errorf("invalid scheduled date %q, expected YYYY-MM-DD", *due)
 			}
-			task.Due = date.Format(time.RFC3339)
+			item.Due = date.Format(time.RFC3339)
 		}
 	}
-	return task, nil
+	return item, nil
 }

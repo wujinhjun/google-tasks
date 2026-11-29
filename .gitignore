@@ -1,4 +1,6 @@
 /gtasks
-/gtasks.exe
-/client.json
-/token.json
+client.json
+token.json
+.DS_Store
+*.out
+*.test

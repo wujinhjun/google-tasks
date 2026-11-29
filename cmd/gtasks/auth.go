@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -26,8 +28,11 @@ const (
 )
 
 type credentials struct {
-	config *oauth2.Config
-	dir    string
+	config     *oauth2.Config
+	dir        string
+	openURL    func(string) error
+	stderr     io.Writer
+	httpClient *http.Client
 }
 
 func loadCredentials() (credentials, error) {
@@ -35,7 +40,10 @@ func loadCredentials() (credentials, error) {
 	if err != nil {
 		return credentials{}, err
 	}
-	dir = filepath.Join(dir, "gtasks")
+	return loadCredentialsFromDir(filepath.Join(dir, "gtasks"))
+}
+
+func loadCredentialsFromDir(dir string) (credentials, error) {
 	path := filepath.Join(dir, clientFile)
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -58,7 +66,33 @@ func loadCredentials() (credentials, error) {
 		return credentials{}, errors.New("expected Google OAuth client credentials")
 	}
 	config.Endpoint = google.Endpoint
-	return credentials{config: config, dir: dir}, nil
+	return credentials{
+		config:  config,
+		dir:     dir,
+		openURL: openBrowser,
+		stderr:  os.Stderr,
+	}, nil
+}
+
+func openBrowser(url string) error {
+	if runtime.GOOS != "darwin" {
+		return nil
+	}
+	return exec.Command("open", url).Start()
+}
+
+func (c credentials) errWriter() io.Writer {
+	if c.stderr != nil {
+		return c.stderr
+	}
+	return os.Stderr
+}
+
+func (c credentials) oauthClient() *http.Client {
+	if c.httpClient != nil {
+		return c.httpClient
+	}
+	return &http.Client{Timeout: 30 * time.Second}
 }
 
 func (c credentials) login(ctx context.Context) error {
@@ -82,7 +116,7 @@ func (c credentials) login(ctx context.Context) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /callback", func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
-		if query.Get("state") != state {
+		if subtle.ConstantTimeCompare([]byte(query.Get("state")), []byte(state)) != 1 {
 			http.Error(w, "Invalid OAuth state.", http.StatusBadRequest)
 			return
 		}
@@ -94,7 +128,12 @@ func (c credentials) login(ctx context.Context) error {
 		}
 
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		fmt.Fprintln(w, "Authorization response received. Return to gtasks.")
+		if response.err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprintln(w, "Authorization failed. Return to gtasks for details.")
+		} else {
+			fmt.Fprintln(w, "Authorization received. You can close this tab and return to gtasks.")
+		}
 		select {
 		case callback <- response:
 		default:
@@ -112,12 +151,9 @@ func (c credentials) login(ctx context.Context) error {
 	}()
 
 	url := config.AuthCodeURL(state, oauth2.AccessTypeOffline, oauth2.SetAuthURLParam("prompt", "consent"), oauth2.S256ChallengeOption(verifier))
-	fmt.Fprintln(os.Stderr, "Open this URL to authorize gtasks:", url)
-	switch runtime.GOOS {
-	case "darwin":
-		_ = exec.CommandContext(ctx, "open", url).Run()
-	case "linux":
-		_ = exec.CommandContext(ctx, "xdg-open", url).Run()
+	fmt.Fprintln(c.errWriter(), "Open this URL to authorize gtasks:", url)
+	if c.openURL != nil {
+		_ = c.openURL(url)
 	}
 
 	select {
@@ -129,7 +165,8 @@ func (c credentials) login(ctx context.Context) error {
 		if response.err != nil {
 			return response.err
 		}
-		token, err := config.Exchange(ctx, response.code, oauth2.VerifierOption(verifier))
+		exchangeCtx := context.WithValue(ctx, oauth2.HTTPClient, c.oauthClient())
+		token, err := config.Exchange(exchangeCtx, response.code, oauth2.VerifierOption(verifier))
 		if err != nil {
 			return fmt.Errorf("exchange Google authorization code: %w", err)
 		}
@@ -153,7 +190,7 @@ func (c credentials) service(ctx context.Context) (*tasks.Service, error) {
 		return nil, errors.New("missing Google refresh token; run gtasks login")
 	}
 
-	ctx = context.WithValue(ctx, oauth2.HTTPClient, &http.Client{Timeout: 30 * time.Second})
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, c.oauthClient())
 	source := &savedTokenSource{
 		source: c.config.TokenSource(ctx, &token),
 		token:  token,
@@ -178,13 +215,17 @@ func (s *savedTokenSource) Token() (*oauth2.Token, error) {
 	if err != nil {
 		return nil, fmt.Errorf("refresh Google OAuth token: %w", err)
 	}
-	if token.AccessToken != s.token.AccessToken || token.RefreshToken != s.token.RefreshToken || !token.Expiry.Equal(s.token.Expiry) {
-		if err := saveToken(s.dir, token); err != nil {
+	persisted := *token
+	if persisted.RefreshToken == "" && s.token.RefreshToken != "" {
+		persisted.RefreshToken = s.token.RefreshToken
+	}
+	if persisted.AccessToken != s.token.AccessToken || persisted.RefreshToken != s.token.RefreshToken || !persisted.Expiry.Equal(s.token.Expiry) {
+		if err := saveToken(s.dir, &persisted); err != nil {
 			return nil, fmt.Errorf("save refreshed Google OAuth token: %w", err)
 		}
-		s.token = *token
+		s.token = persisted
 	}
-	return token, nil
+	return &persisted, nil
 }
 
 func saveToken(dir string, token *oauth2.Token) error {
@@ -192,13 +233,31 @@ func saveToken(dir string, token *oauth2.Token) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(file.Name())
+	tmpPath := file.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := file.Chmod(0o600); err != nil {
+		_ = file.Close()
+		return err
+	}
 	if err := json.NewEncoder(file).Encode(token); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Sync(); err != nil {
 		_ = file.Close()
 		return err
 	}
 	if err := file.Close(); err != nil {
 		return err
 	}
-	return os.Rename(file.Name(), filepath.Join(dir, tokenFile))
+	if err := os.Rename(tmpPath, filepath.Join(dir, tokenFile)); err != nil {
+		return err
+	}
+	renamed = true
+	return nil
 }
