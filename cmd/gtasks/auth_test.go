@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -125,29 +127,40 @@ func TestSaveTokenAndPermissions(t *testing.T) {
 	}
 }
 
-type fakeTokenSource struct {
-	token *oauth2.Token
-	err   error
-}
-
-func (f *fakeTokenSource) Token() (*oauth2.Token, error) {
-	if f.err != nil {
-		return nil, f.err
-	}
-	cp := *f.token
-	return &cp, nil
-}
-
 func TestSavedTokenSource(t *testing.T) {
-	dir := t.TempDir()
-	expiry := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
-	initial := oauth2.Token{AccessToken: "old", RefreshToken: "keep-refresh", Expiry: expiry}
+	expired := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
+	fresh := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+
+	t.Run("returns valid in-memory token without refreshing", func(t *testing.T) {
+		called := false
+		src := &savedTokenSource{
+			dir:   t.TempDir(),
+			token: oauth2.Token{AccessToken: "valid", RefreshToken: "ref", Expiry: fresh},
+			refresh: func(*oauth2.Token) (*oauth2.Token, error) {
+				called = true
+				return nil, errors.New("should not refresh")
+			},
+		}
+		got, err := src.Token()
+		if err != nil || got.AccessToken != "valid" {
+			t.Fatalf("Token = (%+v, %v)", got, err)
+		}
+		if called {
+			t.Fatal("refresh should not be called for a valid token")
+		}
+	})
 
 	t.Run("persists refreshed token and preserves refresh token when omitted", func(t *testing.T) {
+		dir := t.TempDir()
 		src := &savedTokenSource{
-			source: &fakeTokenSource{token: &oauth2.Token{AccessToken: "new", Expiry: expiry.Add(time.Hour)}},
-			token:  initial,
-			dir:    dir,
+			dir:   dir,
+			token: oauth2.Token{AccessToken: "old", RefreshToken: "keep-refresh", Expiry: expired},
+			refresh: func(current *oauth2.Token) (*oauth2.Token, error) {
+				if current.RefreshToken != "keep-refresh" {
+					t.Fatalf("unexpected refresh token input: %q", current.RefreshToken)
+				}
+				return &oauth2.Token{AccessToken: "new", Expiry: fresh}, nil
+			},
 		}
 		got, err := src.Token()
 		if err != nil {
@@ -156,24 +169,148 @@ func TestSavedTokenSource(t *testing.T) {
 		if got.AccessToken != "new" || got.RefreshToken != "keep-refresh" {
 			t.Fatalf("unexpected token: %+v", got)
 		}
-		data, err := os.ReadFile(filepath.Join(dir, tokenFile))
+		saved, err := readToken(dir)
 		if err != nil {
-			t.Fatalf("read saved token: %v", err)
-		}
-		var saved oauth2.Token
-		if err := json.Unmarshal(data, &saved); err != nil {
-			t.Fatal(err)
+			t.Fatalf("readToken: %v", err)
 		}
 		if saved.AccessToken != "new" || saved.RefreshToken != "keep-refresh" {
 			t.Fatalf("unexpected disk token: %+v", saved)
 		}
 	})
 
-	t.Run("propagates refresh error", func(t *testing.T) {
+	t.Run("adopts valid disk token refreshed by another process without overwriting", func(t *testing.T) {
+		dir := t.TempDir()
+		diskToken := &oauth2.Token{AccessToken: "from-other-process", RefreshToken: "new-ref", Expiry: fresh}
+		if err := saveToken(dir, diskToken); err != nil {
+			t.Fatal(err)
+		}
+
+		called := false
 		src := &savedTokenSource{
-			source: &fakeTokenSource{err: errors.New("boom")},
-			token:  initial,
-			dir:    dir,
+			dir:   dir,
+			token: oauth2.Token{AccessToken: "stale", RefreshToken: "old-ref", Expiry: expired},
+			refresh: func(*oauth2.Token) (*oauth2.Token, error) {
+				called = true
+				return nil, errors.New("should not call refresh when disk token is valid")
+			},
+		}
+		got, err := src.Token()
+		if err != nil {
+			t.Fatalf("Token: %v", err)
+		}
+		if called {
+			t.Fatal("refresh was called even though disk token was already valid")
+		}
+		if got.AccessToken != "from-other-process" || got.RefreshToken != "new-ref" {
+			t.Fatalf("got = %+v, want disk token", got)
+		}
+	})
+
+	t.Run("uses newer disk refresh token if present when both access tokens are expired", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := saveToken(dir, &oauth2.Token{AccessToken: "disk-old", RefreshToken: "disk-refresh", Expiry: expired}); err != nil {
+			t.Fatal(err)
+		}
+		var usedRefresh string
+		src := &savedTokenSource{
+			dir:   dir,
+			token: oauth2.Token{AccessToken: "mem-old", RefreshToken: "mem-refresh", Expiry: expired},
+			refresh: func(current *oauth2.Token) (*oauth2.Token, error) {
+				usedRefresh = current.RefreshToken
+				return &oauth2.Token{AccessToken: "refreshed", Expiry: fresh}, nil
+			},
+		}
+		got, err := src.Token()
+		if err != nil {
+			t.Fatalf("Token: %v", err)
+		}
+		if usedRefresh != "disk-refresh" || got.RefreshToken != "disk-refresh" {
+			t.Fatalf("usedRefresh=%q, got=%+v", usedRefresh, got)
+		}
+	})
+
+	t.Run("serializes concurrent refreshes across separate token sources via file lock", func(t *testing.T) {
+		dir := t.TempDir()
+		initial := oauth2.Token{AccessToken: "stale", RefreshToken: "ref-1", Expiry: expired}
+		if err := saveToken(dir, &initial); err != nil {
+			t.Fatal(err)
+		}
+
+		var refreshCount atomic.Int32
+		makeSource := func() *savedTokenSource {
+			return &savedTokenSource{
+				dir:   dir,
+				token: initial,
+				refresh: func(*oauth2.Token) (*oauth2.Token, error) {
+					refreshCount.Add(1)
+					time.Sleep(30 * time.Millisecond)
+					return &oauth2.Token{AccessToken: "shared-fresh", RefreshToken: "ref-1", Expiry: fresh}, nil
+				},
+			}
+		}
+
+		const workers = 4
+		var wg sync.WaitGroup
+		results := make(chan string, workers)
+		errs := make(chan error, workers)
+		for range workers {
+			src := makeSource()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				tok, err := src.Token()
+				if err != nil {
+					errs <- err
+					return
+				}
+				results <- tok.AccessToken
+			}()
+		}
+		wg.Wait()
+		close(results)
+		close(errs)
+
+		for err := range errs {
+			t.Fatalf("unexpected concurrent Token error: %v", err)
+		}
+		for tok := range results {
+			if tok != "shared-fresh" {
+				t.Fatalf("access token = %q, want shared-fresh", tok)
+			}
+		}
+		if got := refreshCount.Load(); got != 1 {
+			t.Fatalf("refresh count = %d, want 1", got)
+		}
+	})
+
+	t.Run("formats invalid_grant with actionable re-login hint", func(t *testing.T) {
+		for name, refreshErr := range map[string]error{
+			"RetrieveError": &oauth2.RetrieveError{ErrorCode: "invalid_grant", ErrorDescription: "Token has been expired or revoked."},
+			"wrapped text":  errors.New(`oauth2: "invalid_grant" "expired"`),
+		} {
+			t.Run(name, func(t *testing.T) {
+				src := &savedTokenSource{
+					dir:   t.TempDir(),
+					token: oauth2.Token{AccessToken: "old", RefreshToken: "ref", Expiry: expired},
+					refresh: func(*oauth2.Token) (*oauth2.Token, error) {
+						return nil, refreshErr
+					},
+				}
+				_, err := src.Token()
+				if err == nil || !strings.Contains(err.Error(), "run gtasks login to re-authorize") {
+					t.Fatalf("err = %v, want re-authorize hint", err)
+				}
+			})
+		}
+	})
+
+	t.Run("propagates generic refresh error", func(t *testing.T) {
+		src := &savedTokenSource{
+			dir:   t.TempDir(),
+			token: oauth2.Token{AccessToken: "old", RefreshToken: "ref", Expiry: expired},
+			refresh: func(*oauth2.Token) (*oauth2.Token, error) {
+				return nil, errors.New("network timeout")
+			},
 		}
 		if _, err := src.Token(); err == nil || !strings.Contains(err.Error(), "refresh Google OAuth token") {
 			t.Fatalf("err = %v, want refresh error", err)
@@ -276,13 +413,9 @@ func TestLoginFlow(t *testing.T) {
 		if !strings.Contains(stderr.String(), "Open this URL to authorize gtasks:") {
 			t.Fatalf("expected auth URL on stderr, got %q", stderr.String())
 		}
-		data, err := os.ReadFile(filepath.Join(dir, tokenFile))
+		saved, err := readToken(dir)
 		if err != nil {
 			t.Fatalf("token.json not saved: %v", err)
-		}
-		var saved oauth2.Token
-		if err := json.Unmarshal(data, &saved); err != nil {
-			t.Fatal(err)
 		}
 		if saved.AccessToken != "tok-123" || saved.RefreshToken != "ref-456" {
 			t.Fatalf("unexpected saved token: %+v", saved)
@@ -353,7 +486,8 @@ func TestLoginFlow(t *testing.T) {
 				go func() {
 					parsed, _ := url.Parse(rawURL)
 					q := parsed.Query()
-					resp, err := http.Get(q.Get("redirect_uri") + "?state=" + url.QueryEscape(q.Get("state")) + "&code=abc")
+					client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+					resp, err := client.Get(q.Get("redirect_uri") + "?state=" + url.QueryEscape(q.Get("state")) + "&code=abc")
 					if err == nil {
 						_ = resp.Body.Close()
 					}

@@ -6,12 +6,23 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"syscall"
 
 	"github.com/spf13/cobra"
 )
 
 var version = "dev"
+
+func resolveVersion() string {
+	if version != "" && version != "dev" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return version
+}
 
 type serviceLoader func(context.Context) (taskService, error)
 
@@ -38,7 +49,7 @@ func newCommand(load serviceLoader) *cobra.Command {
 	root := &cobra.Command{
 		Use:           "gtasks",
 		Short:         "Manage Google Tasks lists and tasks through CLI and MCP",
-		Version:       version,
+		Version:       resolveVersion(),
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}

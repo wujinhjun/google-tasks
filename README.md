@@ -41,9 +41,11 @@ go build -o gtasks ./cmd/gtasks
    gtasks login
    ```
 
-`gtasks` requests the `https://www.googleapis.com/auth/tasks` scope, which covers all Google Tasks lists in the account. The resulting OAuth token is saved atomically to `~/Library/Application Support/gtasks/token.json` with `0600` permissions.
+`gtasks` requests the `https://www.googleapis.com/auth/tasks` scope, which covers all Google Tasks lists in the account. The resulting OAuth token is saved atomically to `~/Library/Application Support/gtasks/token.json` with `0600` permissions, and concurrent token refreshes across CLI and MCP processes are serialized with a local file lock (`token.lock`).
 
-> **Note:** Google OAuth apps in **External / Testing** mode issue refresh tokens that expire after 7 days. Re-run `gtasks login` when your token expires.
+> **Avoiding 7-day token expiration:** Google OAuth apps in **External / Testing** mode issue refresh tokens that expire after 7 days.
+> - **Personal `@gmail.com` accounts:** Switch the app's publishing status to **In Production** under **Google Auth Platform → Audience** (no need to submit for Google verification for personal use; `auth/tasks` is a sensitive scope, not a restricted scope). Then re-run `gtasks login` once and click **Advanced → Go to \<app\> (unsafe)** on the one-time unverified-app prompt. Refresh tokens will remain long-lived (subject to Google's 100-user cap for unverified apps).
+> - **Google Workspace accounts:** Set the audience type to **Internal** to avoid both 7-day expiration and the unverified-app warning.
 
 ## CLI Usage
 

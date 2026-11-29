@@ -13,7 +13,7 @@ func serveMCP(ctx context.Context, service taskService) error {
 }
 
 func newMCPServer(service taskService) *mcp.Server {
-	server := mcp.NewServer(&mcp.Implementation{Name: "gtasks", Version: version}, nil)
+	server := mcp.NewServer(&mcp.Implementation{Name: "gtasks", Version: resolveVersion()}, nil)
 
 	readOnly := &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: boolPtr(true)}
 	additive := &mcp.ToolAnnotations{DestructiveHint: boolPtr(false), OpenWorldHint: boolPtr(true)}

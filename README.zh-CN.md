@@ -41,9 +41,11 @@ go build -o gtasks ./cmd/gtasks
    gtasks login
    ```
 
-工具使用的 OAuth scope 为 `https://www.googleapis.com/auth/tasks`，覆盖账号下的全部任务清单与任务。授权令牌会以原子写入方式保存在 `~/Library/Application Support/gtasks/token.json`，文件权限为 `0600`。
+工具使用的 OAuth scope 为 `https://www.googleapis.com/auth/tasks`，覆盖账号下的全部任务清单与任务。授权令牌会以原子写入方式保存在 `~/Library/Application Support/gtasks/token.json`（权限 `0600`），并通过本地文件锁（`token.lock`）避免 CLI 与 MCP 多进程并发刷新时互相覆盖。
 
-> **提示：** Google OAuth 应用在 **External / Testing** 模式下签发的 refresh token 会在 7 天后过期，过期后重新执行 `gtasks login` 即可。
+> **如何避免 7 天过期：** Google OAuth 应用在 **External / Testing** 模式下签发的 refresh token 会在 7 天后过期。
+> - **个人 `@gmail.com` 账号：** 在 **Google Auth Platform → Audience** 中点击 **Publish app** 切换为 **In Production**（个人自用无需提交 Google 审核，`auth/tasks` 属于 Sensitive scope 而非 Restricted scope），随后重新执行一次 `gtasks login`，在首次授权页点 **高级 → 转至应用（不安全）** 即可获得长期有效的 refresh token（未验证应用限制最多 100 名用户）。
+> - **Google Workspace 账号：** 将应用类型设为 **Internal**，即可同时避免 7 天过期与“未经验证”提示。
 
 ## CLI 用法
 

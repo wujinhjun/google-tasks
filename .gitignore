@@ -1,6 +1,7 @@
 /gtasks
 client.json
 token.json
+token.lock
 .DS_Store
 *.out
 *.test

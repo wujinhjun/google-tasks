@@ -13,7 +13,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -23,8 +25,9 @@ import (
 )
 
 const (
-	clientFile = "client.json"
-	tokenFile  = "token.json"
+	clientFile    = "client.json"
+	tokenFile     = "token.json"
+	tokenLockFile = "token.lock"
 )
 
 type credentials struct {
@@ -173,12 +176,33 @@ func (c credentials) login(ctx context.Context) error {
 		if token.RefreshToken == "" {
 			return errors.New("Google returned no refresh token")
 		}
-		return saveToken(c.dir, token)
+		return withTokenLock(c.dir, func() error {
+			return saveToken(c.dir, token)
+		})
 	}
 }
 
 func (c credentials) service(ctx context.Context) (*tasks.Service, error) {
-	data, err := os.ReadFile(filepath.Join(c.dir, tokenFile))
+	token, err := readToken(c.dir)
+	if err != nil {
+		return nil, err
+	}
+
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, c.oauthClient())
+	source := &savedTokenSource{
+		dir:   c.dir,
+		token: *token,
+		refresh: func(current *oauth2.Token) (*oauth2.Token, error) {
+			return c.config.TokenSource(ctx, current).Token()
+		},
+	}
+	client := oauth2.NewClient(ctx, source)
+	client.Timeout = 30 * time.Second
+	return tasks.NewService(ctx, option.WithHTTPClient(client))
+}
+
+func readToken(dir string) (*oauth2.Token, error) {
+	data, err := os.ReadFile(filepath.Join(dir, tokenFile))
 	if err != nil {
 		return nil, fmt.Errorf("read Google OAuth token (run gtasks login): %w", err)
 	}
@@ -189,43 +213,81 @@ func (c credentials) service(ctx context.Context) (*tasks.Service, error) {
 	if token.RefreshToken == "" {
 		return nil, errors.New("missing Google refresh token; run gtasks login")
 	}
-
-	ctx = context.WithValue(ctx, oauth2.HTTPClient, c.oauthClient())
-	source := &savedTokenSource{
-		source: c.config.TokenSource(ctx, &token),
-		token:  token,
-		dir:    c.dir,
-	}
-	client := oauth2.NewClient(ctx, source)
-	client.Timeout = 30 * time.Second
-	return tasks.NewService(ctx, option.WithHTTPClient(client))
+	return &token, nil
 }
 
 type savedTokenSource struct {
-	mu     sync.Mutex
-	source oauth2.TokenSource
-	token  oauth2.Token
-	dir    string
+	mu      sync.Mutex
+	dir     string
+	token   oauth2.Token
+	refresh func(*oauth2.Token) (*oauth2.Token, error)
 }
 
 func (s *savedTokenSource) Token() (*oauth2.Token, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	token, err := s.source.Token()
-	if err != nil {
-		return nil, fmt.Errorf("refresh Google OAuth token: %w", err)
+
+	if s.token.Valid() {
+		cp := s.token
+		return &cp, nil
 	}
-	persisted := *token
-	if persisted.RefreshToken == "" && s.token.RefreshToken != "" {
-		persisted.RefreshToken = s.token.RefreshToken
-	}
-	if persisted.AccessToken != s.token.AccessToken || persisted.RefreshToken != s.token.RefreshToken || !persisted.Expiry.Equal(s.token.Expiry) {
+
+	var result oauth2.Token
+	err := withTokenLock(s.dir, func() error {
+		base := s.token
+		if diskToken, err := readToken(s.dir); err == nil {
+			if diskToken.Valid() {
+				s.token = *diskToken
+				result = *diskToken
+				return nil
+			}
+			base = *diskToken
+		}
+
+		refreshed, err := s.refresh(&base)
+		if err != nil {
+			return formatTokenRefreshError(err)
+		}
+		persisted := *refreshed
+		if persisted.RefreshToken == "" && base.RefreshToken != "" {
+			persisted.RefreshToken = base.RefreshToken
+		}
 		if err := saveToken(s.dir, &persisted); err != nil {
-			return nil, fmt.Errorf("save refreshed Google OAuth token: %w", err)
+			return fmt.Errorf("save refreshed Google OAuth token: %w", err)
 		}
 		s.token = persisted
+		result = persisted
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	return &persisted, nil
+	return &result, nil
+}
+
+func formatTokenRefreshError(err error) error {
+	var retrieveErr *oauth2.RetrieveError
+	if (errors.As(err, &retrieveErr) && strings.EqualFold(retrieveErr.ErrorCode, "invalid_grant")) ||
+		strings.Contains(strings.ToLower(err.Error()), "invalid_grant") {
+		return fmt.Errorf("Google OAuth token expired or revoked; run gtasks login to re-authorize: %w", err)
+	}
+	return fmt.Errorf("refresh Google OAuth token: %w", err)
+}
+
+func withTokenLock(dir string, fn func() error) error {
+	lockPath := filepath.Join(dir, tokenLockFile)
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("open token lock file: %w", err)
+	}
+	defer func() {
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+		_ = lockFile.Close()
+	}()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		return fmt.Errorf("lock token file: %w", err)
+	}
+	return fn()
 }
 
 func saveToken(dir string, token *oauth2.Token) error {
